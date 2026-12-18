@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
-Read a Partners loan CSV, POST each row to n8n, print TSV for Sheets paste.
+Read a Partners loan CSV, POST each row to n8n, write TSV for Sheets paste.
 
 Columns out: Name, Street, Site, Result, Notes
 
+Results are appended to the outfile as each row finishes, so a rerun with the
+same outfile resumes: rows that already have a Site are skipped, failed rows
+are retried. Outfile defaults to data/import-12.7.csv -> data/12.7/results.tsv.
+
 Usage:
-  python3 partners_csv_post_microsites.py loans.csv
-  python3 partners_csv_post_microsites.py loans.csv --dry-run
-  python3 partners_csv_post_microsites.py loans.csv --limit 3
-  python3 partners_csv_post_microsites.py loans.csv --outfile results.tsv
+  python3 partners_csv_post_microsites.py data/import-12.7.csv
+  python3 partners_csv_post_microsites.py data/import-12.7.csv --dry-run
+  python3 partners_csv_post_microsites.py data/import-12.7.csv --limit 3
+  python3 partners_csv_post_microsites.py data/import-12.7.csv --workers 4
+  python3 partners_csv_post_microsites.py data/import-12.7.csv --outfile results.tsv
 
 Example CSV row (header optional):
   Bryan Lynch,Joel Morgan,43971,386000,Conventional,3.375,520000,74.231,Refinancing,
@@ -23,9 +28,11 @@ import csv
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -287,16 +294,84 @@ def tsv_escape(s: str) -> str:
     return (s or "").replace("\t", " ").replace("\n", " ").replace("\r", "")
 
 
+OUT_HEADER = ["Name", "Street", "Site", "Result", "Notes"]
+
+
+def row_key(name: str, street: str) -> tuple[str, str]:
+    norm = lambda s: re.sub(r"\s+", " ", s).strip().lower()
+    return norm(name), norm(street)
+
+
+def default_outfile(csv_path: Path) -> Path:
+    stem = csv_path.stem
+    if stem.startswith("import-"):
+        stem = stem[len("import-"):]
+    return csv_path.parent / stem / "results.tsv"
+
+
+def load_results(path: Path) -> dict[tuple[str, str], list[str]]:
+    """Existing outfile rows keyed by (name, street); later lines win."""
+    results: dict[tuple[str, str], list[str]] = {}
+    if not path.is_file():
+        return results
+    with path.open(newline="", encoding="utf-8") as f:
+        for fields in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if not fields or fields[:2] == OUT_HEADER[:2]:
+                continue
+            fields = (fields + [""] * len(OUT_HEADER))[: len(OUT_HEADER)]
+            results[row_key(fields[0], fields[1])] = fields
+    return results
+
+
+def write_compacted(
+    path: Path,
+    order: list[tuple[str, str]],
+    results: dict[tuple[str, str], list[str]],
+) -> None:
+    """Rewrite outfile with one line per row, in input order."""
+    seen = set()
+    lines = ["\t".join(OUT_HEADER)]
+    for key in order + list(results):
+        if key in seen or key not in results:
+            continue
+        seen.add(key)
+        lines.append("\t".join(tsv_escape(x) for x in results[key]))
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def post_with_retries(
+    url: str, payload: dict, retries: int, timeout: float
+) -> tuple[int, Any]:
+    for attempt in range(retries + 1):
+        status, resp = post_json(url, payload, timeout=timeout)
+        if status != 0 and status < 500:
+            break
+        if attempt < retries:
+            time.sleep(2 * (attempt + 1))
+    return status, resp
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("csv_path", type=Path, help="Path to loan CSV")
     ap.add_argument("--webhook", default=DEFAULT_WEBHOOK, help="n8n webhook URL")
-    ap.add_argument("--dry-run", action="store_true", help="Do not POST")
-    ap.add_argument("--limit", type=int, default=0, help="Max rows (0 = all)")
-    ap.add_argument("--sleep", type=float, default=0.5, help="Delay between POSTs")
-    ap.add_argument("--outfile", type=Path, default=None, help="Write TSV here too")
+    ap.add_argument("--dry-run", action="store_true", help="Do not POST or write outfile")
+    ap.add_argument("--limit", type=int, default=0, help="Max rows to POST this run (0 = all)")
+    ap.add_argument("--sleep", type=float, default=0.5, help="Delay after each POST, per worker")
+    ap.add_argument("--workers", type=int, default=1, help="Parallel POSTs (default 1)")
+    ap.add_argument("--retries", type=int, default=2, help="Retries on network/5xx errors")
+    ap.add_argument("--timeout", type=float, default=180.0, help="Per-request timeout seconds")
+    ap.add_argument(
+        "--outfile",
+        type=Path,
+        default=None,
+        help="Results TSV, also used to resume (default: <dir>/<date>/results.tsv)",
+    )
+    ap.add_argument("--force", action="store_true", help="POST rows even if they already have a Site")
     ap.add_argument("--payloads-out", type=Path, default=None, help="Write JSON payloads")
     args = ap.parse_args()
 
@@ -320,15 +395,20 @@ def main() -> int:
                 header_map[key] = i
         start = 1
 
-    lines_out = ["Name\tStreet\tSite\tResult\tNotes"]
+    outfile: Path = args.outfile or default_outfile(args.csv_path)
+    results = load_results(outfile)
+    if results:
+        print(f"Resuming from {outfile} ({len(results)} rows recorded)", file=sys.stderr)
+
+    order: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    todo: list[tuple[int, tuple[str, str], str, str, dict]] = []
     payloads_dump: list[dict] = []
-    processed = 0
+    n_existing = n_skipped = 0
 
     for row in rows[start:]:
         if not row or not any(clean(c) for c in row):
             continue
-        if args.limit and processed >= args.limit:
-            break
 
         r = row_to_dict(row, header_map)
         name = (
@@ -344,55 +424,116 @@ def main() -> int:
             ]
             if p
         )
+        key = row_key(name, street_disp)
+        if key in seen:
+            continue
+        seen.add(key)
+        order.append(key)
+        n = len(order)
 
         payload = build_payload(r)
-        processed += 1
-
         if payload is None:
-            lines_out.append(
-                "\t".join(
-                    tsv_escape(x)
-                    for x in [name, street_disp, "", "skipped", "no address"]
-                )
-            )
-            print(f"[{processed}] SKIP (no address): {name}", file=sys.stderr)
+            n_skipped += 1
+            results[key] = [name, street_disp, "", "skipped", "no address"]
+            print(f"[{n}] SKIP (no address): {name}", file=sys.stderr)
             continue
 
+        prev = results.get(key)
+        if prev and prev[2] and not args.force:
+            n_existing += 1
+            continue
+
+        if args.limit and len(todo) >= args.limit:
+            continue
+        todo.append((n, key, name, street_disp, payload))
         payloads_dump.append(payload)
 
-        if args.dry_run:
-            lines_out.append(
-                "\t".join(
-                    tsv_escape(x) for x in [name, street_disp, "", "dry_run", ""]
+    print(
+        f"{len(order)} rows: {n_existing} already have a site, "
+        f"{n_skipped} skipped (no address), {len(todo)} to post",
+        file=sys.stderr,
+    )
+
+    if args.dry_run:
+        for n, _, name, _, payload in todo:
+            print(f"[{n}] DRY-RUN: {name} -> {payload['street']}", file=sys.stderr)
+        print(f"(dry run: would write {outfile})", file=sys.stderr)
+    elif todo:
+        outfile.parent.mkdir(parents=True, exist_ok=True)
+        new_file = not outfile.is_file() or outfile.stat().st_size == 0
+        lock = threading.Lock()
+        done = 0
+
+        def work(task: tuple) -> list[str]:
+            _, _, name, street_disp, payload = task
+            status, resp = post_with_retries(
+                args.webhook, payload, args.retries, args.timeout
+            )
+            if args.sleep > 0:
+                time.sleep(args.sleep)
+            return [
+                name,
+                street_disp,
+                extract_site(resp),
+                extract_result(status, resp),
+                extract_notes(status, resp),
+            ]
+
+        with outfile.open("a", encoding="utf-8") as out:
+            if new_file:
+                out.write("\t".join(OUT_HEADER) + "\n")
+            def record(fut) -> None:
+                nonlocal done
+                n, key, name, _, _ = futures[fut]
+                fields = fut.result()
+                with lock:
+                    results[key] = fields
+                    out.write("\t".join(tsv_escape(x) for x in fields) + "\n")
+                    out.flush()
+                    done += 1
+                print(
+                    f"[{done}/{len(todo)}] row {n} {name}: {fields[3]} {fields[2]}",
+                    file=sys.stderr,
                 )
-            )
-            print(
-                f"[{processed}] DRY-RUN: {name} -> {payload['street']}",
-                file=sys.stderr,
-            )
-            continue
 
-        print(f"[{processed}] POST: {name} ...", file=sys.stderr, end=" ", flush=True)
-        status, resp = post_json(args.webhook, payload)
-        site = extract_site(resp)
-        result = extract_result(status, resp)
-        notes = extract_notes(status, resp)
-        print(f"{result} {site or ''}", file=sys.stderr)
-        lines_out.append(
-            "\t".join(
-                tsv_escape(x) for x in [name, street_disp, site, result, notes]
-            )
-        )
-        if args.sleep > 0:
-            time.sleep(args.sleep)
+            pool = ThreadPoolExecutor(max_workers=max(1, args.workers))
+            futures = {pool.submit(work, t): t for t in todo}
+            interrupted = False
+            try:
+                for fut in as_completed(futures):
+                    record(fut)
+            except KeyboardInterrupt:
+                interrupted = True
+                for fut in futures:
+                    fut.cancel()
+                in_flight = [f for f in futures if not f.cancelled() and not f.done()]
+                print(
+                    f"\nInterrupted; waiting for {len(in_flight)} in-flight POSTs "
+                    "so they are recorded (Ctrl-C again to abort)...",
+                    file=sys.stderr,
+                )
+                for fut in as_completed(in_flight):
+                    record(fut)
+            pool.shutdown()
+        if interrupted:
+            write_compacted(outfile, order, results)
+            print(f"Saved progress to {outfile}. Rerun the same command to resume.", file=sys.stderr)
+            return 130
 
-    text = "\n".join(lines_out) + "\n"
-    sys.stdout.write(text)
+    if not args.dry_run and outfile.is_file():
+        write_compacted(outfile, order, results)
+        print(f"Wrote {outfile}", file=sys.stderr)
 
-    if args.outfile:
-        args.outfile.write_text(text, encoding="utf-8")
-        print(f"Wrote {args.outfile}", file=sys.stderr)
+    missing = [
+        k for k in order
+        if results.get(k, OUT_HEADER)[3] != "skipped" and not results.get(k, [""] * 3)[2]
+    ]
+    if not args.dry_run:
+        n_ok = len(order) - len(missing) - n_skipped
+        print(f"{n_ok} rows have a site, {len(missing)} still missing", file=sys.stderr)
+
     if args.payloads_out:
+        args.payloads_out.parent.mkdir(parents=True, exist_ok=True)
         args.payloads_out.write_text(
             json.dumps(payloads_dump, indent=2), encoding="utf-8"
         )
@@ -400,7 +541,7 @@ def main() -> int:
             f"Wrote {len(payloads_dump)} payloads -> {args.payloads_out}",
             file=sys.stderr,
         )
-    return 0
+    return 0 if args.dry_run or not missing else 2
 
 
 if __name__ == "__main__":

@@ -1,0 +1,134 @@
+{
+  "name": "Send email (Mailgun)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "send-email",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "5b0f6f0e-6a51-4a4e-9a55-0c1f3d2a9b01",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "0c8d3a0e-2f7e-4c55-8f3a-6d7b1e9c4a10",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Email webhook secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.body.email }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            },
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.body.message }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8e2a1c44-3b7d-4f0a-9c51-2d6e8f1a7b02",
+      "name": "Has email and message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "fromEmail": "Cindie <cindie@YOUR-MAILGUN-DOMAIN>",
+        "toEmail": "={{ $json.body.email }}",
+        "subject": "={{ $json.body.subject || 'Your personalized property page' }}",
+        "text": "={{ $json.body.message }}",
+        "html": "={{ $json.body.message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/(https?:\\/\\/[^\\s]+|%unsubscribe_url%)/g, '<a href=\"$1\">$1</a>').replace(/\\n/g, '<br>') }}"
+      },
+      "id": "3f9b7d21-6c4e-4a8f-b1d2-7e5a9c0f3b03",
+      "name": "Mailgun",
+      "type": "n8n-nodes-base.mailgun",
+      "typeVersion": 1,
+      "position": [460, -100],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "mailgunApi": {
+          "id": "",
+          "name": "Mailgun account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'sent', id: $json.id, message: $json.message } }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "a7c4e2f9-1d3b-4e6a-8f2c-9b5d0e7a1c04",
+      "name": "Respond sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, -180]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'error', error: $json.error?.message || $json.error || 'Mailgun send failed' } }}",
+        "options": { "responseCode": 502 }
+      },
+      "id": "b2e8f1a6-4c9d-4b7e-a3f5-0d1c6e9b2a05",
+      "name": "Respond Mailgun error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [700, -20]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'error', error: 'email and message are required' } }}",
+        "options": { "responseCode": 400 }
+      },
+      "id": "d4f1b3c8-7e2a-4d9f-b6c1-3a8e5f0d7b06",
+      "name": "Respond bad request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [460, 120]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Has email and message?", "type": "main", "index": 0 }]]
+    },
+    "Has email and message?": {
+      "main": [
+        [{ "node": "Mailgun", "type": "main", "index": 0 }],
+        [{ "node": "Respond bad request", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mailgun": {
+      "main": [
+        [{ "node": "Respond sent", "type": "main", "index": 0 }],
+        [{ "node": "Respond Mailgun error", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}

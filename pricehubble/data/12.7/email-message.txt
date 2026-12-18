@@ -1,0 +1,7 @@
+Hi {first_name}, this is Cindie, I work with Erik Papke at Partners Mortgage. We’ve put together a free, personalized property page where you can explore your home’s estimated value, equity, neighborhood trends, and other helpful resources, all in one place.
+
+Feel free to check it out here: {Site}
+
+--
+Partners Mortgage · 1687 Eureka Rd Ste 100, Roseville, CA 95661
+Don't want these emails? Unsubscribe: %unsubscribe_url%
