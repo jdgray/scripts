@@ -158,6 +158,17 @@ def post_json(
         return 0, str(e)
 
 
+def load_suppressions(paths: list[Path]) -> set[str]:
+    """Email addresses found anywhere in the given files (one per line, CSV, pasted text...)."""
+    emails: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            raise ConfigError(f"--suppress file not found: {path}")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        emails.update(m.lower() for m in re.findall(r"[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+", text))
+    return emails
+
+
 def confirmed_sent(body: str) -> bool:
     """The Mailgun workflow's success response is {"status": "sent", ...}."""
     try:
@@ -189,7 +200,8 @@ def run(args: argparse.Namespace) -> int:
 
     todo: list[tuple[int, str, dict]] = []
     seen: set[str] = set()
-    counts = {"sent": 0, "uncertain": 0, "invalid": 0, "duplicate": 0}
+    suppressed = load_suppressions(args.suppress)
+    counts = {"sent": 0, "uncertain": 0, "invalid": 0, "duplicate": 0, "opted out": 0}
     for i, row in enumerate(rows, 1):
         email = row.get(email_col, "")
         key = email.lower()
@@ -201,6 +213,9 @@ def run(args: argparse.Namespace) -> int:
             counts["duplicate"] += 1
             continue
         seen.add(key)
+        if key in suppressed:
+            counts["opted out"] += 1
+            continue
         prev = status.get(key)
         if prev == "sent":
             counts["sent"] += 1
@@ -222,6 +237,7 @@ def run(args: argparse.Namespace) -> int:
     print(
         f"{len(rows)} rows: {counts['sent']} already sent, {counts['uncertain']} uncertain, "
         f"{counts['invalid']} invalid email, {counts['duplicate']} duplicate email, "
+        f"{counts['opted out']} opted out, "
         f"{len(todo)} to send (log: {log_path})",
         file=sys.stderr,
     )
@@ -322,6 +338,13 @@ def main() -> int:
     ap.add_argument("--message-file", type=Path, default=None, help="Read the message template from a file")
     ap.add_argument("--subject", default="", help="Subject template")
     ap.add_argument("--email-column", default=None, help="Column with the email address (auto-detected)")
+    ap.add_argument(
+        "--suppress",
+        type=Path,
+        action="append",
+        default=[],
+        help="File of opted-out email addresses to skip (repeatable; any format, addresses are found by pattern)",
+    )
     ap.add_argument("--log", type=Path, default=None, help="Send log (default: <dataset>.email-log.tsv)")
     ap.add_argument("--dry-run", action="store_true", help="Show payloads; send nothing")
     ap.add_argument("--limit", type=int, default=0, help="Max emails to send this run (0 = all)")

@@ -20,5 +20,5 @@ export N8N_EMAIL_WEBHOOK=https://pricehubble.app.n8n.cloud/webhook/send-email
 export N8N_EMAIL_SECRET_HEADER=us-api-key   # Name field of the "US Header Auth" credential
 export N8N_EMAIL_SECRET=...                 # Value field of that credential
 python3 build_email_list.py data/import-12.7.csv data/12.7/results.tsv
-python3 n8n_send_emails.py data/12.7/email-list.csv --subject "Your personalized property page" --message-file data/12.7/email-message.txt --dry-run
-python3 n8n_send_emails.py data/12.7/email-list.csv --subject "Your personalized property page" --message-file data/12.7/email-message.txt --limit 5   # rerun without --limit to send all; resumes
+python3 n8n_send_emails.py data/12.7/email-list.csv --subject "Your personalized property page" --message-file data/12.7/email-message.txt --suppress data/opt-outs.txt --dry-run
+python3 n8n_send_emails.py data/12.7/email-list.csv --subject "Your personalized property page" --message-file data/12.7/email-message.txt --suppress data/opt-outs.txt --limit 5   # rerun without --limit to send all; resumes
